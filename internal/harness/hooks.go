@@ -10,13 +10,11 @@ import (
 	"runtime"
 	"strings"
 
-	"operon/internal/vault"
+	"github.com/abrez-rizvi/operon-cli/internal/okf"
+	"github.com/abrez-rizvi/operon-cli/internal/vault"
 )
 
-const (
-	hooksRelPath  = ".agents/hooks.json"
-	postToolMatch = "write_file|edit_file|replace_file_content|multi_replace_file_content"
-)
+const postToolMatch = "write_file|edit_file|replace_file_content|multi_replace_file_content"
 
 type hookCommand struct {
 	Type    string `json:"type"`
@@ -43,13 +41,66 @@ type hookInput struct {
 	} `json:"toolCall"`
 }
 
+type systemMessageBody struct {
+	SystemMessage string `json:"systemMessage"`
+}
+
+type injectedStep struct {
+	SystemMessage systemMessageBody `json:"systemMessage"`
+}
+
+type sessionStartOutput struct {
+	InjectSteps []injectedStep `json:"injectSteps"`
+}
+
 type postToolOutput struct {
 	OverwriteResult string `json:"overwriteResult"`
 }
 
-// InstallHooks merges the "operon" entry into <repoRoot>/.agents/hooks.json without clobbering siblings.
-func InstallHooks(repoRoot string) error {
-	hooksPath := filepath.Join(repoRoot, filepath.FromSlash(hooksRelPath))
+// GlobalHooksPath returns OPERON_HOOKS_FILE when set, else ~/.gemini/config/hooks.json.
+func GlobalHooksPath() (string, error) {
+	if p := strings.TrimSpace(os.Getenv(vault.HooksEnvVar)); p != "" {
+		return filepath.Abs(p)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("cannot determine home directory: %w", err)
+	}
+	return filepath.Join(home, ".gemini", "config", "hooks.json"), nil
+}
+
+// BuildHookCommand constructs the hook command using an absolute binary path.
+// On Windows with --vault (4 quote chars), prefixing `call` prevents `cmd /c`
+// from stripping the first and last quote around paths with spaces.
+func BuildHookCommand(exePath, customVault string) string {
+	exe := strings.TrimSpace(exePath)
+	if exe == "" {
+		exe = vault.BinaryName
+	}
+	cv := strings.TrimSpace(customVault)
+	if cv == "" {
+		return fmt.Sprintf(`"%s" check --hook`, exe)
+	}
+	if runtime.GOOS == "windows" {
+		return fmt.Sprintf(`call "%s" check --vault "%s" --hook`, exe, cv)
+	}
+	return fmt.Sprintf(`"%s" check --vault "%s" --hook`, exe, cv)
+}
+
+// InstallGlobalHooks merges the "operon" entry into GlobalHooksPath() and returns that path.
+func InstallGlobalHooks(exePath, customVault string) (string, error) {
+	p, err := GlobalHooksPath()
+	if err != nil {
+		return "", err
+	}
+	if err := InstallGlobalHooksAt(p, exePath, customVault); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+// InstallGlobalHooksAt merges the "operon" entry into hooksPath without clobbering siblings.
+func InstallGlobalHooksAt(hooksPath, exePath, customVault string) error {
 	if err := os.MkdirAll(filepath.Dir(hooksPath), 0o755); err != nil {
 		return err
 	}
@@ -65,7 +116,7 @@ func InstallHooks(repoRoot string) error {
 		}
 	}
 
-	cmd := vault.BinaryName + " check --hook"
+	cmd := BuildHookCommand(exePath, customVault)
 	spec := operonHookSpec{
 		SessionStart: []hookCommand{
 			{Type: "command", Command: cmd, Timeout: 10},
@@ -93,10 +144,8 @@ func InstallHooks(repoRoot string) error {
 	return os.WriteFile(hooksPath, append(out, '\n'), 0o644)
 }
 
-// RemoveHooks removes the "operon" entry from <repoRoot>/.agents/hooks.json.
-// Deletes hooks.json (and .agents/ if empty) when no sibling hooks remain.
-func RemoveHooks(repoRoot string) error {
-	hooksPath := filepath.Join(repoRoot, filepath.FromSlash(hooksRelPath))
+// RemoveGlobalHooksAt deletes only the "operon" entry from hooksPath, preserving sibling hooks.
+func RemoveGlobalHooksAt(hooksPath string) error {
 	raw, err := os.ReadFile(hooksPath)
 	if os.IsNotExist(err) {
 		return nil
@@ -117,7 +166,6 @@ func RemoveHooks(repoRoot string) error {
 		if err := os.Remove(hooksPath); err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		_ = os.Remove(filepath.Dir(hooksPath)) // Succeeds only if .agents/ is empty.
 		return nil
 	}
 
@@ -130,7 +178,7 @@ func RemoveHooks(repoRoot string) error {
 
 // RunHook handles Antigravity/Gemini hook JSON on stdin/stdout.
 // Always emits strict camelCase JSON and fails open (returns nil).
-func RunHook(stdin io.Reader, stdout io.Writer) error {
+func RunHook(stdin io.Reader, stdout io.Writer, flagVault string) error {
 	raw, err := io.ReadAll(stdin)
 	if err != nil {
 		return writeEmpty(stdout)
@@ -144,24 +192,50 @@ func RunHook(stdin io.Reader, stdout io.Writer) error {
 
 	switch in.HookEventName {
 	case "SessionStart":
+		exePath, err := os.Executable()
+		if err != nil || strings.TrimSpace(exePath) == "" {
+			exePath = vault.BinaryName
+		}
 		if repo, ok := vault.FindLinkedRepo(in.Cwd); ok {
 			_, _ = vault.CheckRepo(repo)
+			msg := "Knowledge vault mounted at .operon/. Read .operon/_index.md for project and global context. Write project notes under .operon/project/; only edit .operon/global/ when explicitly asked. " + okf.SchemaHint
+			return writeSessionMessage(stdout, msg)
 		}
-		return writeEmpty(stdout)
+		vp, _ := vault.ResolveVaultPath(flagVault)
+		msg := fmt.Sprintf("Personal knowledge vault available (vault: %s). If this workspace needs vault context or project notes, run: \"%s\" link", vp, exePath)
+		return writeSessionMessage(stdout, msg)
 
 	case "PostToolUse":
 		edited := extractEditedPath(in.ToolCall.Args)
-		// Fast path: exit immediately with zero disk work for non-.operon edits.
-		if !isInsideRepoDir(edited) {
+		if edited == "" {
+			return writeEmpty(stdout)
+		}
+		absEdited := edited
+		if !filepath.IsAbs(absEdited) {
+			absEdited = filepath.Join(in.Cwd, absEdited)
+		}
+		absEdited = filepath.Clean(absEdited)
+
+		var (
+			res vault.CheckResult
+			ok  bool
+		)
+		if isInsideRepoDir(edited) {
+			if repo, found := resolveHookRepo(in.Cwd, absEdited); found {
+				var cErr error
+				res, cErr = vault.CheckRepo(repo)
+				ok = cErr == nil
+			}
+		} else if vp, vErr := vault.ResolveVaultPath(flagVault); vErr == nil && vault.IsPathWithin(absEdited, vp) {
+			var cErr error
+			res, cErr = vault.CheckVault(vp)
+			ok = cErr == nil
+		} else {
+			// Fast path: exit immediately with zero disk work for normal code edits.
 			return writeEmpty(stdout)
 		}
 
-		repo, ok := resolveHookRepo(in.Cwd, edited)
-		if !ok {
-			return writeEmpty(stdout)
-		}
-		res, err := vault.CheckRepo(repo)
-		if err != nil || len(res.Issues) == 0 {
+		if !ok || len(res.Issues) == 0 {
 			return writeEmpty(stdout)
 		}
 
@@ -171,6 +245,8 @@ func RunHook(stdin io.Reader, stdout io.Writer) error {
 			msg.WriteByte('\n')
 			msg.WriteString(iss.String())
 		}
+		msg.WriteByte('\n')
+		msg.WriteString(okf.SchemaHint)
 		return json.NewEncoder(stdout).Encode(postToolOutput{OverwriteResult: msg.String()})
 
 	default:
@@ -181,6 +257,14 @@ func RunHook(stdin io.Reader, stdout io.Writer) error {
 func writeEmpty(w io.Writer) error {
 	_, err := io.WriteString(w, "{}\n")
 	return err
+}
+
+func writeSessionMessage(w io.Writer, msg string) error {
+	return json.NewEncoder(w).Encode(sessionStartOutput{
+		InjectSteps: []injectedStep{
+			{SystemMessage: systemMessageBody{SystemMessage: msg}},
+		},
+	})
 }
 
 func extractEditedPath(args map[string]any) string {
@@ -214,13 +298,12 @@ func isInsideRepoDir(p string) bool {
 	return false
 }
 
-func resolveHookRepo(cwd, editedPath string) (string, bool) {
+func resolveHookRepo(cwd, absEdited string) (string, bool) {
 	if repo, ok := vault.FindLinkedRepo(cwd); ok {
 		return repo, true
 	}
-	if filepath.IsAbs(editedPath) {
-		norm := filepath.Clean(editedPath)
-		dir := filepath.Dir(norm)
+	if filepath.IsAbs(absEdited) {
+		dir := filepath.Dir(filepath.Clean(absEdited))
 		for {
 			if base := filepath.Base(dir); strings.EqualFold(base, vault.RepoDirName) {
 				parent := filepath.Dir(dir)

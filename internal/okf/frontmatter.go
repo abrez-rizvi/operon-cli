@@ -12,10 +12,9 @@ import (
 )
 
 var (
-	fenceRe     = regexp.MustCompile(`^---\s*$`)
-	dateOnlyRe  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
-	yamlLineRe  = regexp.MustCompile(`line (\d+):`)
-	h1HeadingRe = regexp.MustCompile(`^#\s+(.+?)\s*$`)
+	fenceRe    = regexp.MustCompile(`^---\s*$`)
+	dateOnlyRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}$`)
+	yamlLineRe = regexp.MustCompile(`line (\d+):`)
 
 	validStatuses = map[string]bool{
 		"active":     true,
@@ -30,6 +29,9 @@ var (
 		"unverified": true,
 	}
 )
+
+// SchemaHint is a concise one-line reminder appended to CLI and hook validation errors.
+const SchemaHint = "Required frontmatter: type, title, description, status (active|draft|deprecated|superseded), updated (YYYY-MM-DD or RFC3339)"
 
 // Issue describes a single OKF frontmatter validation failure with a 1-based line number.
 type Issue struct {
@@ -243,120 +245,8 @@ func ParseAndValidate(relPath string, content []byte) (Doc, []Issue) {
 	return doc, issues
 }
 
-// BackfillSeedFrontmatter fills missing title, status, and updated fields inside existing
-// valid YAML frontmatter during `operon init --seed`, preserving original line endings.
-func BackfillSeedFrontmatter(content []byte, fallbackTitle string, mtime time.Time) ([]byte, bool) {
-	hasBOM := bytes.HasPrefix(content, []byte{0xEF, 0xBB, 0xBF})
-	raw := content
-	if hasBOM {
-		raw = content[3:]
-	}
-	eol := "\n"
-	if bytes.Contains(raw, []byte("\r\n")) {
-		eol = "\r\n"
-	}
-
-	normalized := strings.ReplaceAll(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\r", "\n")
-	lines := strings.Split(normalized, "\n")
-	if len(lines) == 0 || !fenceRe.MatchString(lines[0]) {
-		return content, false
-	}
-
-	end := -1
-	for i := 1; i < len(lines); i++ {
-		if fenceRe.MatchString(lines[i]) {
-			end = i
-			break
-		}
-	}
-	if end == -1 {
-		return content, false
-	}
-
-	rawYAML := strings.Join(lines[1:end], "\n")
-	var root yaml.Node
-	if strings.TrimSpace(rawYAML) != "" {
-		if err := yaml.Unmarshal([]byte(rawYAML), &root); err != nil {
-			return content, false
-		}
-	}
-
-	keys := map[string]string{}
-	if root.Kind == yaml.DocumentNode && len(root.Content) > 0 {
-		body := root.Content[0]
-		if body.Kind != yaml.MappingNode && body.Tag != "!!null" {
-			return content, false
-		}
-		if body.Kind == yaml.MappingNode {
-			for i := 0; i+1 < len(body.Content); i += 2 {
-				k := body.Content[i]
-				v := body.Content[i+1]
-				if v.Kind == yaml.ScalarNode && v.Tag != "!!null" {
-					keys[k.Value] = strings.TrimSpace(v.Value)
-				} else {
-					keys[k.Value] = ""
-				}
-			}
-		}
-	}
-
-	var additions []string
-	if _, ok := keys["title"]; !ok {
-		title := firstH1(lines[end+1:])
-		if title == "" {
-			title = keys["name"]
-		}
-		if title == "" {
-			title = fallbackTitle
-		}
-		additions = append(additions, "title: "+yamlQuoteIfNeeded(title))
-	}
-	if _, ok := keys["status"]; !ok {
-		additions = append(additions, "status: active")
-	}
-	if _, ok := keys["updated"]; !ok {
-		additions = append(additions, "updated: "+mtime.UTC().Format(time.RFC3339))
-	}
-
-	if len(additions) == 0 {
-		return content, false
-	}
-
-	outLines := make([]string, 0, len(lines)+len(additions))
-	outLines = append(outLines, lines[:end]...)
-	outLines = append(outLines, additions...)
-	outLines = append(outLines, lines[end:]...)
-
-	rebuilt := strings.Join(outLines, eol)
-	if hasBOM {
-		return append([]byte{0xEF, 0xBB, 0xBF}, []byte(rebuilt)...), true
-	}
-	return []byte(rebuilt), true
-}
-
 func normalizeLines(b []byte) string {
 	b = bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
 	s := strings.ReplaceAll(string(b), "\r\n", "\n")
 	return strings.ReplaceAll(s, "\r", "\n")
-}
-
-func firstH1(bodyLines []string) string {
-	for _, line := range bodyLines {
-		if m := h1HeadingRe.FindStringSubmatch(line); len(m) == 2 {
-			return strings.Join(strings.Fields(m[1]), " ")
-		}
-	}
-	return ""
-}
-
-func yamlQuoteIfNeeded(s string) string {
-	s = strings.Join(strings.Fields(s), " ")
-	if s == "" {
-		return `""`
-	}
-	// Quote when characters could confuse YAML scalars.
-	if strings.ContainsAny(s, ":{}[],&*#?|-<>=!%@`\"'") {
-		return strconv.Quote(s)
-	}
-	return s
 }

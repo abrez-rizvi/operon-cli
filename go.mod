@@ -1,4 +1,4 @@
-module operon
+module github.com/abrez-rizvi/operon-cli
 
 go 1.27.5
 

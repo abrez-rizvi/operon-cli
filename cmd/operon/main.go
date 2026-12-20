@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
-	"operon/internal/harness"
-	"operon/internal/vault"
+	"github.com/abrez-rizvi/operon-cli/internal/harness"
+	"github.com/abrez-rizvi/operon-cli/internal/okf"
+	"github.com/abrez-rizvi/operon-cli/internal/vault"
 )
 
 func main() {
@@ -43,9 +45,9 @@ func printUsage(w io.Writer) {
 	fmt.Fprintf(w, `Usage: %s <command> [flags]
 
 Commands:
-  init [--vault <path>] [--seed <dir>]   Create central vault (optionally seed skills/workflows)
+  init [--vault <path>] [--no-hooks]     Create central vault and install global hooks
   link [--vault <path>] [repo-slug]      Link current repo to central vault via %s/
-  unlink                                 Remove %s/ junctions and hooks without touching vault files
+  unlink                                 Remove %s/ junctions without touching vault files
   check [--vault <path>] [--hook]        Validate OKF frontmatter and update %s
 `, vault.BinaryName, vault.RepoDirName, vault.RepoDirName, vault.IndexFileName)
 }
@@ -54,7 +56,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	flagVault := fs.String("vault", "", "Central vault path (overrides OPERON_VAULT)")
-	flagSeed := fs.String("seed", "", "Seed directory containing skills/, workflows/, or knowledge/")
+	flagNoHooks := fs.Bool("no-hooks", false, "Skip installing global Antigravity hooks")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -68,21 +70,34 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
-	res, err := vault.Init(vp, *flagSeed)
+	res, err := vault.Init(vp)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
 
-	fmt.Fprintf(stdout, "Initialized vault: %s\n", res.VaultPath)
-	if *flagSeed != "" {
-		fmt.Fprintf(stdout, "Seeded %d file(s) (%d backfilled)\n", res.SeededFiles, res.Backfilled)
+	exePath, exeErr := os.Executable()
+	if exeErr != nil || exePath == "" {
+		exePath = vault.BinaryName
 	}
-	fmt.Fprintf(stdout, "Indexed %d valid doc(s) -> %s\n", res.Check.ValidCount, res.Check.IndexPath)
+
+	fmt.Fprintf(stdout, "binary: %s\n", exePath)
+	fmt.Fprintf(stdout, "vault: %s\n", res.VaultPath)
+	if !*flagNoHooks {
+		hooksPath, err := harness.InstallGlobalHooks(exePath, *flagVault)
+		if err != nil {
+			fmt.Fprintf(stderr, "error installing global hooks: %v\n", err)
+			return 2
+		}
+		fmt.Fprintf(stdout, "hooks: %s\n", hooksPath)
+	}
+	fmt.Fprintf(stdout, "index: %s\n", res.Check.IndexPath)
+
 	if len(res.Check.Issues) > 0 {
 		for _, iss := range res.Check.Issues {
 			fmt.Fprintln(stderr, iss.String())
 		}
+		fmt.Fprintln(stderr, okf.SchemaHint)
 		return 1
 	}
 	return 0
@@ -119,15 +134,18 @@ func runLink(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
-	if err := harness.InstallHooks(res.RepoRoot); err != nil {
-		fmt.Fprintf(stderr, "error installing hooks: %v\n", err)
-		return 2
-	}
 
-	fmt.Fprintf(stdout, "Linked %s -> %s (slug: %s)\n", res.RepoRoot, res.ProjectDir, res.Slug)
-	fmt.Fprintf(stdout, "Indexed %d valid doc(s) -> %s\n", res.Check.ValidCount, res.Check.IndexPath)
-	for _, iss := range res.Check.Issues {
-		fmt.Fprintln(stderr, iss.String())
+	opDir := filepath.Join(res.RepoRoot, vault.RepoDirName)
+	fmt.Fprintf(stdout, "repo: %s\n", res.RepoRoot)
+	fmt.Fprintf(stdout, "slug: %s\n", res.Slug)
+	fmt.Fprintf(stdout, "project: %s\n", filepath.Join(opDir, vault.ProjectDirName))
+	fmt.Fprintf(stdout, "global: %s\n", filepath.Join(opDir, vault.GlobalDirName))
+	fmt.Fprintf(stdout, "index: %s\n", res.Check.IndexPath)
+	if len(res.Check.Issues) > 0 {
+		for _, iss := range res.Check.Issues {
+			fmt.Fprintln(stderr, iss.String())
+		}
+		fmt.Fprintln(stderr, okf.SchemaHint)
 	}
 	return 0
 }
@@ -148,16 +166,8 @@ func runUnlink(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
-	repoRoot, ok := vault.FindLinkedRepo(cwd)
-	if !ok {
-		fmt.Fprintf(stderr, "error: no linked %s directory found from %s\n", vault.RepoDirName, cwd)
-		return 2
-	}
-	if err := harness.RemoveHooks(repoRoot); err != nil {
-		fmt.Fprintf(stderr, "error removing hooks: %v\n", err)
-		return 2
-	}
-	if _, err := vault.Unlink(repoRoot); err != nil {
+	repoRoot, err := vault.Unlink(cwd)
+	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
@@ -179,7 +189,7 @@ func runCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 2
 	}
 	if *flagHook {
-		_ = harness.RunHook(stdin, stdout)
+		_ = harness.RunHook(stdin, stdout, *flagVault)
 		return 0
 	}
 
@@ -209,8 +219,9 @@ func runCheck(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		for _, iss := range res.Issues {
 			fmt.Fprintln(stderr, iss.String())
 		}
+		fmt.Fprintln(stderr, okf.SchemaHint)
 		return 1
 	}
-	fmt.Fprintf(stdout, "OK: %d valid doc(s)\n", res.ValidCount)
+	fmt.Fprintf(stdout, "OK: %d valid doc(s) (%s)\n", res.ValidCount, res.IndexPath)
 	return 0
 }

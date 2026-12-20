@@ -10,10 +10,10 @@ import (
 
 func TestNormalizeRemoteAndSanitizeSlug(t *testing.T) {
 	cases := map[string]string{
-		"git@github.com:Alice/My-Repo.git":            "github.com/alice/my-repo",
-		"https://github.com/Alice/My-Repo.git/":       "github.com/alice/my-repo",
-		"ssh://git@gitlab.com:2222/team/service.git":  "gitlab.com:2222/team/service",
-		"https://user:pass@example.com/Org/Repo":      "example.com/org/repo",
+		"git@github.com:Alice/My-Repo.git":           "github.com/alice/my-repo",
+		"https://github.com/Alice/My-Repo.git/":      "github.com/alice/my-repo",
+		"ssh://git@gitlab.com:2222/team/service.git": "gitlab.com:2222/team/service",
+		"https://user:pass@example.com/Org/Repo":     "example.com/org/repo",
 	}
 	for in, want := range cases {
 		if got := NormalizeRemote(in); got != want {
@@ -94,48 +94,32 @@ func TestWriteIndexIfChangedPreservesMtime(t *testing.T) {
 	}
 }
 
-func TestInitSeedBackfillLinkSortQuarantineAndSafeUnlink(t *testing.T) {
+func TestInitLinkSortQuarantineAndSafeUnlink(t *testing.T) {
 	tmp := t.TempDir()
-	seedDir := filepath.Join(tmp, "seed")
 	vaultDir := filepath.Join(tmp, "vault")
 	repoDir := filepath.Join(tmp, "repo")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 
-	// Seed a skill missing status/updated and a supporting reference doc.
-	skillDir := filepath.Join(seedDir, "skills", "demo")
+	// Link auto-creates vault directories even when init has not been run yet.
+	linkRes, err := Link(repoDir, vaultDir, "my-app")
+	if err != nil {
+		t.Fatalf("Link failed (expected auto-init): %v", err)
+	}
+
+	// Write a valid global skill and exempt supporting doc directly into the vault.
+	skillDir := filepath.Join(vaultDir, "skills", "demo")
 	refDir := filepath.Join(skillDir, "references")
 	if err := os.MkdirAll(refDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	skillPath := filepath.Join(skillDir, "SKILL.md")
-	if err := os.WriteFile(skillPath, []byte("---\ntype: skill\nname: demo\ndescription: Demo skill\n---\n\n# Demo Skill\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	seedTime := time.Date(2026, 6, 1, 9, 0, 0, 0, time.UTC)
-	if err := os.Chtimes(skillPath, seedTime, seedTime); err != nil {
+	skillContent := "---\ntype: skill\ntitle: Demo Skill\ndescription: Demo skill\nstatus: active\nupdated: 2026-06-01T09:00:00Z\n---\n\n# Demo Skill\n"
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(skillContent), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(refDir, "extra.md"), []byte("# No frontmatter allowed here\n"), 0o644); err != nil {
 		t.Fatal(err)
-	}
-
-	initRes, err := Init(vaultDir, seedDir)
-	if err != nil {
-		t.Fatalf("Init failed: %v", err)
-	}
-	if initRes.Backfilled != 1 {
-		t.Fatalf("expected 1 backfilled file, got %d", initRes.Backfilled)
-	}
-	if len(initRes.Check.Issues) != 0 {
-		t.Fatalf("expected 0 vault issues, got: %v", initRes.Check.Issues)
-	}
-
-	// Link repoDir (non-git folder works too).
-	if err := os.MkdirAll(repoDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	linkRes, err := Link(repoDir, vaultDir, "my-app")
-	if err != nil {
-		t.Fatalf("Link failed: %v", err)
 	}
 
 	// Verify .gitignore in project dir ignores _index.md.
@@ -144,7 +128,7 @@ func TestInitSeedBackfillLinkSortQuarantineAndSafeUnlink(t *testing.T) {
 		t.Fatalf("expected project .gitignore to contain %s, got %q (err=%v)", IndexFileName, string(gi), err)
 	}
 
-	// Write older valid note, newer deprecated note, and invalid note through the junction!
+	// Write older valid note, newer deprecated note, and invalid note through the junction.
 	older := "---\ntype: knowledge\ntitle: Older Note\ndescription: First note\nstatus: active\nupdated: 2026-08-01\n---\n"
 	newer := "---\ntype: decision\ntitle: Newer Note\ndescription: Second note\nstatus: deprecated\nupdated: 2026-12-01\n---\n"
 	invalid := "---\ntype: knowledge\ntitle: Broken\n---\n"
@@ -183,7 +167,7 @@ func TestInitSeedBackfillLinkSortQuarantineAndSafeUnlink(t *testing.T) {
 		t.Fatalf("expected broken.md to be quarantined from _index.md:\n%s", idx)
 	}
 	if !strings.Contains(idx, "global/skills/demo/SKILL.md") {
-		t.Fatalf("expected seeded skill in _index.md:\n%s", idx)
+		t.Fatalf("expected global skill in _index.md:\n%s", idx)
 	}
 
 	// Safe unlink must remove .operon/ without deleting vault files.
@@ -209,7 +193,7 @@ func TestResolveCheckTarget(t *testing.T) {
 	tmp := t.TempDir()
 	fakeVault := filepath.Join(tmp, "vault")
 	t.Setenv(VaultEnvVar, fakeVault)
-	if _, err := Init(fakeVault, ""); err != nil {
+	if _, err := Init(fakeVault); err != nil {
 		t.Fatal(err)
 	}
 

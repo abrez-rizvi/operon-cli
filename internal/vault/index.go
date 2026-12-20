@@ -9,7 +9,7 @@ import (
 	"sort"
 	"strings"
 
-	"operon/internal/okf"
+	"github.com/abrez-rizvi/operon-cli/internal/okf"
 )
 
 // IndexEntry represents a validated OKF document rendered into _index.md.

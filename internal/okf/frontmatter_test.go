@@ -3,7 +3,6 @@ package okf
 import (
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestParseAndValidateValid(t *testing.T) {
@@ -148,48 +147,5 @@ func TestParseAndValidateMissingAndSyntaxErrors(t *testing.T) {
 	_, missingIssues := ParseAndValidate("empty-fm.md", []byte("---\n---\n"))
 	if len(missingIssues) != 5 {
 		t.Fatalf("expected 5 missing field issues, got %d: %v", len(missingIssues), missingIssues)
-	}
-}
-
-func TestBackfillSeedFrontmatter(t *testing.T) {
-	mtime := time.Date(2026, 11, 15, 10, 30, 0, 0, time.UTC)
-
-	// plain-style-like: missing title, status, updated
-	plain := "---\r\ntype: Skill\r\nname: plain-style\r\ndescription: Natural replies.\r\n---\r\n\r\n# Plain style\r\n\r\nBody\r\n"
-	out, changed := BackfillSeedFrontmatter([]byte(plain), "plain-style", mtime)
-	if !changed {
-		t.Fatal("expected plain-style backfill to modify content")
-	}
-	if !strings.Contains(string(out), "\r\n") {
-		t.Fatal("expected CRLF line endings to be preserved")
-	}
-	doc, issues := ParseAndValidate("skills/plain-style/SKILL.md", out)
-	if len(issues) != 0 {
-		t.Fatalf("backfilled plain-style failed validation: %v\n%s", issues, string(out))
-	}
-	if doc.Title != "Plain style" || doc.Status != "active" || doc.Updated != "2026-11-15T10:30:00Z" {
-		t.Fatalf("unexpected backfilled doc: %+v", doc)
-	}
-
-	// grilling-like: has title, missing status and updated
-	grilling := "---\ntype: Skill\nname: grilling\ntitle: Grilling — Alignment\ndescription: >-\n  Stress-tests plans.\ntags: [planning]\n---\n\n# Grilling\n"
-	out2, changed2 := BackfillSeedFrontmatter([]byte(grilling), "grilling", mtime)
-	if !changed2 {
-		t.Fatal("expected grilling backfill to modify content")
-	}
-	if strings.Contains(string(out2), "\r\n") {
-		t.Fatal("expected LF line endings to be preserved")
-	}
-	doc2, issues2 := ParseAndValidate("skills/grilling/SKILL.md", out2)
-	if len(issues2) != 0 {
-		t.Fatalf("backfilled grilling failed validation: %v\n%s", issues2, string(out2))
-	}
-	if doc2.Title != "Grilling — Alignment" || doc2.Status != "active" {
-		t.Fatalf("unexpected doc2: %+v", doc2)
-	}
-
-	// Already valid: no-op
-	if out3, changed3 := BackfillSeedFrontmatter(out2, "grilling", mtime); changed3 || string(out3) != string(out2) {
-		t.Fatalf("expected already-valid doc to be a no-op (changed=%v)", changed3)
 	}
 }

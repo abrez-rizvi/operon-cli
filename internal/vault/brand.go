@@ -7,6 +7,7 @@ const (
 	DefaultVaultParent = ".operon"
 	DefaultVaultSubdir = "vault"
 	VaultEnvVar        = "OPERON_VAULT"
+	HooksEnvVar        = "OPERON_HOOKS_FILE"
 	HookKey            = "operon"
 	ExcludeMarker      = "# operon"
 	IndexFileName      = "_index.md"

@@ -3,13 +3,12 @@ package vault
 import (
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 
-	"operon/internal/okf"
+	"github.com/abrez-rizvi/operon-cli/internal/okf"
 )
 
 // ErrNoTarget is returned by ResolveCheckTarget when cwd is neither inside a linked repo nor inside the vault.
@@ -25,10 +24,8 @@ const (
 
 // InitResult reports the outcome of vault initialization.
 type InitResult struct {
-	VaultPath    string
-	SeededFiles  int
-	Backfilled   int
-	Check        CheckResult
+	VaultPath string
+	Check     CheckResult
 }
 
 // CheckResult reports the outcome of validating and indexing a vault or linked repo.
@@ -41,11 +38,11 @@ type CheckResult struct {
 
 // LinkResult reports the outcome of linking a repo to the central vault.
 type LinkResult struct {
-	RepoRoot     string
-	VaultPath    string
-	Slug         string
-	ProjectDir   string
-	Check        CheckResult
+	RepoRoot   string
+	VaultPath  string
+	Slug       string
+	ProjectDir string
+	Check      CheckResult
 }
 
 // ResolveVaultPath resolves the central vault path: --vault > OPERON_VAULT > ~/.operon/vault.
@@ -63,138 +60,33 @@ func ResolveVaultPath(flagVault string) (string, error) {
 	return filepath.Join(home, DefaultVaultParent, DefaultVaultSubdir), nil
 }
 
-// Init creates central vault folders, optionally seeds from seedDir (backfilling missing
-// title/status/updated from mtime), and builds <vault>/_index.md.
-func Init(vaultPath, seedDir string) (InitResult, error) {
+func ensureVaultDirs(absVault string) error {
+	for _, shelf := range GlobalShelves {
+		if err := os.MkdirAll(filepath.Join(absVault, shelf), 0o755); err != nil {
+			return err
+		}
+	}
+	return os.MkdirAll(filepath.Join(absVault, ProjectsDirName), 0o755)
+}
+
+// Init creates central vault folders and builds <vault>/_index.md.
+func Init(vaultPath string) (InitResult, error) {
 	absVault, err := filepath.Abs(vaultPath)
 	if err != nil {
 		return InitResult{}, err
 	}
-	for _, shelf := range GlobalShelves {
-		if err := os.MkdirAll(filepath.Join(absVault, shelf), 0o755); err != nil {
-			return InitResult{}, err
-		}
-	}
-	if err := os.MkdirAll(filepath.Join(absVault, ProjectsDirName), 0o755); err != nil {
+	if err := ensureVaultDirs(absVault); err != nil {
 		return InitResult{}, err
-	}
-
-	res := InitResult{VaultPath: absVault}
-	if strings.TrimSpace(seedDir) != "" {
-		absSeed, err := filepath.Abs(seedDir)
-		if err != nil {
-			return InitResult{}, err
-		}
-		fi, err := os.Stat(absSeed)
-		if err != nil || !fi.IsDir() {
-			return InitResult{}, fmt.Errorf("seed directory %s does not exist or is not a directory", absSeed)
-		}
-		seeded, backfilled, err := copySeedShelves(absSeed, absVault)
-		if err != nil {
-			return InitResult{}, err
-		}
-		res.SeededFiles = seeded
-		res.Backfilled = backfilled
 	}
 
 	check, err := CheckVault(absVault)
 	if err != nil {
 		return InitResult{}, err
 	}
-	res.Check = check
-	return res, nil
-}
-
-func copySeedShelves(seedDir, vaultPath string) (seeded int, backfilled int, err error) {
-	for _, shelf := range GlobalShelves {
-		srcShelf := filepath.Join(seedDir, shelf)
-		fi, statErr := os.Stat(srcShelf)
-		if os.IsNotExist(statErr) || (statErr == nil && !fi.IsDir()) {
-			continue
-		}
-		if statErr != nil {
-			return seeded, backfilled, statErr
-		}
-
-		dstShelf := filepath.Join(vaultPath, shelf)
-		walkErr := filepath.WalkDir(srcShelf, func(srcPath string, d os.DirEntry, wErr error) error {
-			if wErr != nil {
-				return wErr
-			}
-			rel, rErr := filepath.Rel(srcShelf, srcPath)
-			if rErr != nil {
-				return rErr
-			}
-			if rel == "." {
-				return nil
-			}
-			dstPath := filepath.Join(dstShelf, rel)
-			if d.IsDir() {
-				return os.MkdirAll(dstPath, 0o755)
-			}
-			if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
-				return err
-			}
-
-			relPosix := shelf + "/" + filepath.ToSlash(rel)
-			if strings.EqualFold(filepath.Ext(srcPath), ".md") && !IsExempt(relPosix) {
-				info, iErr := d.Info()
-				if iErr != nil {
-					return iErr
-				}
-				data, rdErr := os.ReadFile(srcPath)
-				if rdErr != nil {
-					return rdErr
-				}
-				fallback := seedFallbackTitle(srcPath)
-				updated, changed := okf.BackfillSeedFrontmatter(data, fallback, info.ModTime())
-				if changed {
-					backfilled++
-				}
-				if err := os.WriteFile(dstPath, updated, 0o644); err != nil {
-					return err
-				}
-				seeded++
-				return nil
-			}
-
-			if err := copyFile(srcPath, dstPath); err != nil {
-				return err
-			}
-			seeded++
-			return nil
-		})
-		if walkErr != nil {
-			return seeded, backfilled, walkErr
-		}
-	}
-	return seeded, backfilled, nil
-}
-
-func seedFallbackTitle(srcPath string) string {
-	base := filepath.Base(srcPath)
-	if strings.EqualFold(base, "SKILL.md") || strings.EqualFold(base, "WORKFLOW.md") {
-		return filepath.Base(filepath.Dir(srcPath))
-	}
-	return strings.TrimSuffix(base, filepath.Ext(base))
-}
-
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		return err
-	}
-	return out.Close()
+	return InitResult{
+		VaultPath: absVault,
+		Check:     check,
+	}, nil
 }
 
 // CheckVault validates all global shelves in vaultPath and updates <vault>/_index.md.
@@ -313,7 +205,7 @@ func ResolveCheckTarget(cwd, flagVault string) (TargetKind, string, error) {
 	vp, err := ResolveVaultPath("")
 	if err == nil {
 		absCwd, cwdErr := filepath.Abs(cwd)
-		if cwdErr == nil && isPathWithin(absCwd, vp) {
+		if cwdErr == nil && IsPathWithin(absCwd, vp) {
 			if fi, statErr := os.Stat(vp); statErr == nil && fi.IsDir() {
 				return TargetVault, vp, nil
 			}
@@ -323,8 +215,9 @@ func ResolveCheckTarget(cwd, flagVault string) (TargetKind, string, error) {
 	return 0, "", ErrNoTarget
 }
 
-// Link mounts the central vault into <repo>/.operon/ via junctions, hides local files in
-// .git/info/exclude, ensures projects/<slug>/.gitignore ignores _index.md, and builds _index.md.
+// Link auto-creates central vault folders if missing, mounts them into <repo>/.operon/ via
+// junctions, hides .operon/ in .git/info/exclude, ensures projects/<slug>/.gitignore ignores
+// _index.md, and builds _index.md.
 func Link(cwd, vaultPath, slugArg string) (LinkResult, error) {
 	absCwd, err := filepath.Abs(cwd)
 	if err != nil {
@@ -339,11 +232,8 @@ func Link(cwd, vaultPath, slugArg string) (LinkResult, error) {
 	if err != nil {
 		return LinkResult{}, err
 	}
-	for _, shelf := range GlobalShelves {
-		p := filepath.Join(absVault, shelf)
-		if fi, err := os.Stat(p); err != nil || !fi.IsDir() {
-			return LinkResult{}, fmt.Errorf("vault shelf %s missing (run `%s init` first)", p, BinaryName)
-		}
+	if err := ensureVaultDirs(absVault); err != nil {
+		return LinkResult{}, err
 	}
 
 	var slug string
@@ -379,11 +269,7 @@ func Link(cwd, vaultPath, slugArg string) (LinkResult, error) {
 		}
 	}
 
-	excludes := []string{RepoDirName + "/"}
-	if !IsTracked(root, ".agents/hooks.json") {
-		excludes = append(excludes, ".agents/hooks.json")
-	}
-	if err := AddLocalExcludes(root, excludes); err != nil {
+	if err := AddLocalExcludes(root, []string{RepoDirName + "/"}); err != nil {
 		return LinkResult{}, err
 	}
 
@@ -400,7 +286,7 @@ func Link(cwd, vaultPath, slugArg string) (LinkResult, error) {
 	}, nil
 }
 
-// Unlink safely removes the 4 junctions, deletes .operon/, and removes operon's .git/info/exclude lines.
+// Unlink safely removes the 4 junctions, deletes .operon/, and removes .operon/ from .git/info/exclude.
 // Never deletes any file inside the central vault.
 func Unlink(cwd string) (string, error) {
 	root, ok := FindLinkedRepo(cwd)
@@ -427,7 +313,7 @@ func Unlink(cwd string) (string, error) {
 		return root, fmt.Errorf("could not remove %s (check for unexpected files inside): %w", opDir, err)
 	}
 
-	if err := RemoveLocalExcludes(root, []string{RepoDirName + "/", "/" + RepoDirName + "/", ".agents/hooks.json"}); err != nil {
+	if err := RemoveLocalExcludes(root, []string{RepoDirName + "/", "/" + RepoDirName + "/"}); err != nil {
 		return root, err
 	}
 	return root, nil
@@ -468,7 +354,8 @@ func samePath(a, b string) bool {
 	return ac == bc
 }
 
-func isPathWithin(target, base string) bool {
+// IsPathWithin reports whether target is equal to or nested inside base.
+func IsPathWithin(target, base string) bool {
 	t := filepath.Clean(target)
 	b := filepath.Clean(base)
 	if runtime.GOOS == "windows" {
